@@ -1,0 +1,7 @@
+target/
+dist/
+.DS_Store
+# локальные заметки и снимки
+MECHANICS.md
+mechanics.json
+shots/
