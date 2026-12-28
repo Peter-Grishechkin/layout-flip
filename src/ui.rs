@@ -1,17 +1,18 @@
-//! The window: what was just fixed, the rules, the keys, the exceptions; one screen with one action until access is given.
+//! The window: what was just fixed, the user's rules, the exceptions, the keys, the settings; one screen with one action until access is given.
 use crate::hook::{self, Shared};
 use crate::kit::{self, *};
 use crate::{bare, settings, sys, word_listed, Stats};
 use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, Rect, RichText, Sense, Ui, UiBuilder, ViewportCommand};
 use std::sync::{atomic::Ordering::Relaxed, Arc};
 
-const TABS: [&str; 4] = ["Сейчас", "Правила", "Клавиши", "Исключения"];
+const TABS: [&str; 5] = ["Сейчас", "Правила", "Исключения", "Клавиши", "Настройки"];
 const BAR: f32 = 84.0; // a line for the window buttons, then the tabs
 
 pub struct App {
     sh: Arc<Shared>,
     tab: usize,
     probe: String, new_word: String,
+    rule_from: String, rule_to: String, rule_error: &'static str,
     launch: bool, launch_error: String,
     shown: (u32, f64), // number of the fix on the keys and when it appeared
     shot: Option<String>, frames: u32, shot_requested: bool, hide: bool,
@@ -28,16 +29,18 @@ fn human(secs: u32) -> String {
 impl App {
     /// `view` is for screenshots only: a tab name and "pause" or "access".
     pub fn new(shot: Option<String>, view: &str, hide: bool, sh: Arc<Shared>) -> Self {
-        let tab = ["now", "rules", "keys", "exceptions"].iter().position(|t| view.contains(t)).unwrap_or(0);
+        let tab = ["now", "rules", "exceptions", "keys", "settings"].iter().position(|t| view.contains(t)).unwrap_or(0);
         if shot.is_some() {
             sh.autoswitch.store(!view.contains("pause"), Relaxed);
             sh.running.store(!view.contains("access"), Relaxed);
             if !view.contains("empty") {
                 for (a, b, app) in [("руддщ", "hello", "Telegram"), ("teh", "the", "Google Chrome"), ("hfcgbcfybt", "расписание", "Заметки"), ("ghbdtn", "привет", "Заметки")] { sh.record(a, b, app); }
+                for (a, b) in [("РТЛ", "РЛТ"), ("спс", "спасибо"), ("SEO", "SEO")] { sh.set_rule(a, b); }
                 Stats { words: 1284, chars: 9100, caps: 31, yo: 212, typos: 46 }.add_to(&sh);
             }
         }
         App { tab, launch: shot.is_none() && sys::login_item(), launch_error: String::new(), probe: String::new(), new_word: String::new(),
+            rule_from: String::new(), rule_to: String::new(), rule_error: "",
             shown: (0, -10.0), shot, frames: 0, shot_requested: false, hide, sh }
     }
 
@@ -134,10 +137,52 @@ impl App {
 
     fn rules(&mut self, ui: &mut Ui) {
         let sh = self.sh.clone();
+        heading(ui, "Всегда писать так");
+        ui.add_space(4.0);
+        note(ui, "Правило действует в обеих раскладках: РЛТ останется РЛТ, даже если набрать его как HKN.");
+        ui.add_space(16.0);
+        let mut add = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            let w = (ui.available_width() - 156.0) / 2.0; // the arrow, the button and the gaps;
+            let a = input(ui, &mut self.rule_from, "РТЛ", "Что напечатано", w);
+            ui.label(RichText::new("→").font(regular(BODY)));
+            let b = input(ui, &mut self.rule_to, "РЛТ", "Как писать всегда", w);
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter)) && (a.lost_focus() || b.lost_focus());
+            add = button(ui, "Добавить", Kind::Form).clicked() || enter;
+            if enter { a.request_focus(); }
+        });
+        if add {
+            // one field is enough: the word just stays itself
+            let (from, to) = (self.rule_from.trim(), self.rule_to.trim());
+            let (from, to) = (if from.is_empty() { to } else { from }, if to.is_empty() { from } else { to });
+            self.rule_error = if from.is_empty() { "Впишите слово хотя бы в одно поле." }
+                else if from.contains(char::is_whitespace) { "Слева должно быть одно слово, без пробелов." } else { "" };
+            if self.rule_error.is_empty() { sh.set_rule(from, to); self.rule_from.clear(); self.rule_to.clear(); }
+        }
+        ui.add_space(10.0);
+        if self.rule_error.is_empty() { note(ui, "Чтобы слово просто не менялось, заполните одно поле."); }
+        else { let c = look(ui.ctx()).accent; ui.label(RichText::new(self.rule_error).font(regular(SMALL)).color(c)); }
+        ui.add_space(32.0);
+        heading(ui, "Ваши правила");
+        ui.add_space(12.0);
+        let rules = sh.rules.lock().unwrap().clone();
+        if rules.is_empty() { note(ui, "Пока пусто"); }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            for r in &rules {
+                let text = if r.from == r.to { r.to.clone() } else { format!("{} → {}", r.from, r.to) };
+                if chip(ui, &text) { sh.rules.lock().unwrap().retain(|x| x != r); }
+            }
+        });
+    }
+
+    fn settings(&mut self, ui: &mut Ui) {
+        let sh = self.sh.clone();
         heading(ui, "Исправлять после пробела");
         ui.add_space(4.0);
         for (flag, title, hint) in [
-            (&sh.layout, "Раскладку", "ghbdtn → привет, руддщ → hello"),
+            (&sh.layout, "Раскладку", "ghbdtn → привет, руддщ → hello. Букву внутри слова – сразу: Приdет → Привет"),
             (&sh.autocorrect, "Частые опечатки", "teh → the, сдесь → здесь"),
             (&sh.yofikator, "Букву ё", "еще → ещё, отчет → отчёт"),
             (&sh.double_caps, "Две заглавные в начале", "ПРивет → Привет"),
@@ -161,8 +206,8 @@ impl App {
         let flip = sh.double_shift.load(Relaxed);
         for (keys, flag, title, hint, enabled) in [
             (&["[Shift]"][..], &sh.single_shift, "Сменить раскладку", "Нажмите и сразу отпустите", true),
-            (&["[Shift]", "[Shift]", "или", "[Option]"], &sh.double_shift, "Перевернуть последнее слово", "Дважды Shift сразу после набора. Вернёт и то, что исправилось зря", true),
-            (&["[Shift]", "[Shift]", "или", "[Option]"], &sh.selection, "Перевернуть выделенный текст", if flip { "Выделите текст и нажмите те же клавиши" } else { "Работает вместе с предыдущим правилом" }, flip),
+            (&["[Shift]", "[Shift]", "или", "[Option]"], &sh.double_shift, "Перевернуть слово перед курсором", "Ближайшее слева от курсора. Вернёт и то, что исправилось зря", true),
+            (&["[Shift]", "[Shift]", "или", "[Option]"], &sh.selection, "Перевернуть выделенный текст", if flip { "Слово или отдельные буквы. Если текст выделен, меняется только он" } else { "Работает вместе с предыдущим правилом" }, flip),
             (&["[Cmd]", "[Shift]", "[V]"], &sh.paste_plain, "Вставить без оформления", "Только текст, без шрифтов и цветов", true),
         ] { let v = flag.load(Relaxed); if row(ui, keys, title, hint, Some(v), enabled) { flag.store(!v, Relaxed); } }
         row(ui, &["[Shift]", "+", "[Shift]"], "Пауза и продолжение", "Левый и правый Shift вместе. Работает всегда", None, true);
@@ -272,7 +317,7 @@ impl eframe::App for App {
                 egui::ScrollArea::vertical().id_salt(self.tab).auto_shrink(false).show(ui, |ui| {
                     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(PAD as i8, 28)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        match self.tab { 0 => self.now(ui), 1 => self.rules(ui), 2 => self.keys(ui), _ => self.exceptions(ui) }
+                        match self.tab { 0 => self.now(ui), 1 => self.rules(ui), 2 => self.exceptions(ui), 3 => self.keys(ui), _ => self.settings(ui) }
                     });
                 });
             });

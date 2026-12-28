@@ -1,10 +1,12 @@
 //! Global keyboard hook (macOS): watches typing in every app and fixes the word before its space / Enter / Tab gets through.
-//! A Shift tap changes the layout, double Shift / Option flips the last word or the selection,
+//! A letter put inside a word takes the layout of its neighbours at once.
+//! A Shift tap changes the layout, double Shift / Option flips the selection or the word before the caret,
 //! Left+Right Shift toggles autoswitching, Cmd+Shift+V pastes plain text.
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use crate::{flip, Rule};
 
 /// A fix the hook has made: what was typed, what it became, where.
 #[derive(Clone)]
@@ -19,6 +21,7 @@ pub struct Shared {
     pub trusted: AtomicBool, pub running: AtomicBool,
     pub words: AtomicU32, pub chars: AtomicU32, pub caps: AtomicU32, pub yo: AtomicU32, pub typos: AtomicU32,
     pub ex_words: Mutex<Vec<String>>, pub ex_apps: Mutex<Vec<String>>,
+    pub rules: Mutex<Vec<Rule>>,
     pub recent: Mutex<VecDeque<Fix>>, // newest first; what the user types stays in memory and is never written down
 }
 impl Shared {
@@ -34,6 +37,14 @@ impl Shared {
         list.retain(|w| w.to_lowercase() != word.to_lowercase());
         if on && !word.is_empty() { list.push(word.into()); }
     }
+    /// "Always write `from` as `to`". The newest wish wins: the same words leave the exceptions.
+    pub fn set_rule(&self, from: &str, to: &str) {
+        let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+        self.ex_words.lock().unwrap().retain(|w| ![from, to, &flip(from), &flip(to)].iter().any(|x| same(w, x)));
+        let mut list = self.rules.lock().unwrap();
+        list.retain(|r| !same(&r.from, from));
+        list.push(Rule { from: from.into(), to: to.into() });
+    }
     pub fn set_app_exception(&self, names: &[String], on: bool) {
         let mut list = self.ex_apps.lock().unwrap();
         list.retain(|e| !is_excluded(names, std::slice::from_ref(e)));
@@ -48,7 +59,7 @@ impl Default for Shared {
             trusted: AtomicBool::new(false), running: AtomicBool::new(false),
             words: 0.into(), chars: 0.into(), caps: 0.into(), yo: 0.into(), typos: 0.into(),
             ex_words: Mutex::new(vec!["iPhone".into(), "git".into()]), ex_apps: Mutex::new(vec!["Terminal".into(), "iTerm".into()]),
-            recent: Mutex::default() }
+            rules: Mutex::default(), recent: Mutex::default() }
     }
 }
 
@@ -112,6 +123,19 @@ impl Taps {
     }
 }
 
+/// The nearest word on the line before the caret, and what stands between them. None: there is no word on this line.
+/// A line break or a tab is never crossed: typing it again could send a message or leave the field.
+fn word_before(text: &str) -> Option<(&str, &str)> {
+    let line = text.rsplit(['\n', '\r', '\t', '\u{2028}', '\u{2029}', '\u{fffc}']).next()?; // fffc: a picture inside the text
+    let letter = line.rfind(char::is_alphabetic)?;
+    let start = line[..letter].char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
+    let end = line[letter..].find(char::is_whitespace).map_or(line.len(), |i| letter + i);
+    Some((&line[start..end], &line[end..]))
+}
+/// The part of a word that touches the caret from the left / from the right.
+fn head(text: &str) -> &str { text.rsplit(char::is_whitespace).next().unwrap_or("") }
+fn tail(text: &str) -> &str { text.split(char::is_whitespace).next().unwrap_or("") }
+
 /// An exception matches the visible name, the .app file name or the bundle id.
 pub fn is_excluded(app: &[String], list: &[String]) -> bool {
     app.iter().any(|a| list.iter().any(|e| a.to_lowercase() == e.trim().to_lowercase()))
@@ -120,7 +144,7 @@ pub fn is_excluded(app: &[String], list: &[String]) -> bool {
 #[cfg(target_os = "macos")]
 mod mac {
     use super::*;
-    use crate::{fix_word, flip, has_ru, settings, sys, tray, Cfg, Stats};
+    use crate::{fix_word, flip, has_ru, inside, settings, sys, tray, word_listed, Cfg, Stats};
     use std::ffi::c_void;
     use std::sync::atomic::Ordering::Relaxed;
 
@@ -134,6 +158,10 @@ mod mac {
         fn AXUIElementCreateSystemWide() -> Ref;
         fn AXUIElementSetMessagingTimeout(e: Ref, seconds: f32) -> i32;
         fn AXUIElementCopyAttributeValue(e: Ref, name: Ref, out: *mut Ref) -> i32;
+        fn AXUIElementCopyParameterizedAttributeValue(e: Ref, name: Ref, param: Ref, out: *mut Ref) -> i32;
+        fn AXValueCreate(ty: u32, value: *const c_void) -> Ref;
+        fn AXValueGetValue(v: Ref, ty: u32, out: *mut c_void) -> bool;
+        fn AXValueGetTypeID() -> usize;
         fn CGEventTapCreate(tap: u32, place: u32, opts: u32, mask: u64,
             cb: extern "C" fn(Ref, u32, Ref, Ref) -> Ref, user: Ref) -> Ref;
         fn CGEventTapEnable(tap: Ref, on: bool);
@@ -163,6 +191,8 @@ mod mac {
         fn CFDataGetBytePtr(d: Ref) -> *const u8;
         fn CFGetTypeID(r: Ref) -> usize;
         fn CFStringGetTypeID() -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFNumberGetValue(n: Ref, ty: i64, out: *mut c_void) -> bool;
         fn CFStringCreateWithCString(a: Ref, s: *const u8, enc: u32) -> Ref;
         fn CFStringGetCString(s: Ref, buf: *mut u8, size: i64, enc: u32) -> bool;
         fn CFStringGetLength(s: Ref) -> i64;
@@ -189,11 +219,16 @@ mod mac {
     const BACKSPACE: u16 = 51;
     const KEY_C: u16 = 8;
     const KEY_V: u16 = 9;
+    const LEFT: u16 = 123;
+    const RIGHT: u16 = 124;
+    const ARROW: u64 = 0xA0_0000; // the flags a real arrow key carries
+    const NEAR: i64 = 200; // how much text around the caret is read
 
     struct State {
         sh: Arc<Shared>, port: Ref, taps: Taps,
         buf: String,                  // the word being typed
         last: Option<(String, char)>, // the finished word and what ended it, while the caret is still right after them
+        inside: bool,                 // there were letters right before the caret when `buf` began: it is only a part of the word
         by_hand: bool,                // the user flipped or came back to this word: do not autoswitch it
         ru_ctx: bool,
     }
@@ -202,12 +237,12 @@ mod mac {
     static CLIP: Mutex<()> = Mutex::new(()); // one clipboard job at a time
 
     impl State {
-        fn forget(&mut self) { self.buf.clear(); self.last = None; self.by_hand = false; }
+        fn forget(&mut self) { self.buf.clear(); self.last = None; self.by_hand = false; self.inside = false; }
         fn off_here(&self) -> bool { is_excluded(&sys::front_app_names(), &self.sh.ex_apps.lock().unwrap()) }
     }
 
     pub fn start(sh: Arc<Shared>) {
-        *ST.lock().unwrap() = Some(State { sh, port: NULL, taps: Taps::default(), buf: String::new(), last: None, by_hand: false, ru_ctx: false });
+        *ST.lock().unwrap() = Some(State { sh, port: NULL, taps: Taps::default(), buf: String::new(), last: None, inside: false, by_hand: false, ru_ctx: false });
         sys::known("слово", true); sys::known("word", false); // the first lookup is slow, do it before typing starts
         unsafe {
             let timer = CFRunLoopTimerCreate(NULL, 0.0, 2.0, 0, 0, tick, NULL);
@@ -297,10 +332,33 @@ mod mac {
         }
         match typed_char(key, flags, CGEventGetIntegerValueField(ev, 10) as u32) {
             Some(c @ (' ' | '\r' | '\n' | '\t')) => finish_word(st, proxy, c),
-            Some(c) if !c.is_control() => { st.buf.push(c); st.last = None; }
+            Some(c) if !c.is_control() => {
+                let first = st.buf.is_empty() && st.last.is_none(); // the caret came here by a click or an arrow
+                let moved = if first { first_key(st, c) } else { None };
+                st.buf.push(moved.unwrap_or(c)); st.last = None;
+                if let Some(n) = moved { replace(proxy, 0, &n.to_string()); return false; }
+            }
             _ => st.forget(), // arrows, F-keys, Esc
         }
         true
+    }
+
+    /// Looks at the text around the caret; returns the letter to type instead when the key is in the wrong layout for this word.
+    unsafe fn first_key(st: &mut State, c: char) -> Option<char> {
+        st.inside = false;
+        if st.off_here() { return None; }
+        let (before, _, after) = ax_text(0.1)?; // the key waits for the answer, so not for long
+        let (head, tail) = (head(&before), tail(&after));
+        st.inside = head.ends_with(char::is_alphabetic);
+        let sh = st.sh.clone();
+        if !sh.autoswitch.load(Relaxed) || !sh.layout.load(Relaxed) { return None; }
+        let n = inside(head, c, tail, current_is_ru())?;
+        let (from, to) = (format!("{head}{c}{tail}"), format!("{head}{n}{tail}"));
+        if word_listed(&sh.ex_words.lock().unwrap(), &from) { return None; }
+        select_layout(has_ru(&to)); switched(&sh);
+        Stats { words: 1, chars: 1, ..Default::default() }.add_to(&sh);
+        sh.record(&from, &to, sys::front_app_names().first().map_or("", |s| s));
+        Some(n)
     }
 
     unsafe fn on_tap(st: &mut State, proxy: Ref, tap: Tap) {
@@ -324,7 +382,7 @@ mod mac {
     /// Runs before the space / Enter / Tab reaches the app, so Enter never sends the unfixed word.
     unsafe fn finish_word(st: &mut State, proxy: Ref, delim: char) {
         let raw = std::mem::take(&mut st.buf);
-        let by_hand = std::mem::take(&mut st.by_hand);
+        let (by_hand, part) = (std::mem::take(&mut st.by_hand), std::mem::take(&mut st.inside));
         st.last = None;
         if raw.is_empty() { return; }
         if raw.chars().count() > 40 || !st.sh.autoswitch.load(Relaxed) { return; } // a link or a key, not a word; or a pause
@@ -332,7 +390,8 @@ mod mac {
         if is_excluded(&app, &st.sh.ex_apps.lock().unwrap()) { return; }
         let mut stats = Stats::default();
         let mut cfg = Cfg::from_shared(&st.sh);
-        cfg.autoswitch &= !by_hand; cfg.ru_ctx = st.ru_ctx;
+        cfg.autoswitch &= !by_hand; cfg.ru_ctx = st.ru_ctx && !part; // the end of a word is not a word of one letter
+        if by_hand || part { cfg.rules.clear(); }
         let fixed = fix_word(&raw, &cfg, &mut stats);
         st.ru_ctx = has_ru(&fixed);
         if fixed != raw {
@@ -341,17 +400,19 @@ mod mac {
             stats.add_to(&st.sh);
             st.sh.record(&raw, &fixed, app.first().map_or("", |s| s));
         }
-        st.last = Some((fixed, delim));
+        if !part { st.last = Some((fixed, delim)); }
     }
 
+    /// The selection or the nearest word before the caret. A word that has just been typed is known without asking the app.
     unsafe fn flip_last(st: &mut State, proxy: Ref) {
-        let (word, delim) = if !st.buf.is_empty() { (std::mem::take(&mut st.buf), None) }
-            else if let Some((w, d @ ' ')) = st.last.take() { (w, Some(d)) }
-            else {
-                // nothing typed since the last click, arrow or shortcut: there may be a selection
-                if st.sh.selection.load(Relaxed) { let sh = st.sh.clone(); std::thread::spawn(move || flip_selection(sh)); }
-                return;
-            };
+        let typed = if st.inside { None } else if !st.buf.is_empty() { Some((st.buf.clone(), None)) }
+            else { st.last.clone().filter(|(_, d)| *d == ' ').map(|(w, d)| (w, Some(d))) };
+        let Some((word, delim)) = typed.filter(|(w, _)| flip(w) != *w) else {
+            st.forget();
+            let sh = st.sh.clone();
+            std::thread::spawn(move || flip_at_caret(sh));
+            return;
+        };
         let f = flip(&word);
         let tail: String = delim.iter().collect();
         replace(proxy, word.chars().count() + tail.len(), &format!("{f}{tail}"));
@@ -363,28 +424,55 @@ mod mac {
     }
 
     /// Off the main thread: waits for the other app.
-    fn flip_selection(sh: Arc<Shared>) {
+    fn flip_at_caret(sh: Arc<Shared>) {
         let _one = CLIP.lock();
-        let (text, saved) = match unsafe { ax_selection() } {
-            Some(t) => (t, None),
-            None => {
-                // the app does not tell its selection: copy it
-                let (Some(saved), before) = (sys::Clip::save(), sys::clip_count()) else { return };
-                unsafe { shortcut(KEY_C, CMD); }
-                let copied = (0..20).any(|_| { std::thread::sleep(Duration::from_millis(20)); sys::clip_count() != before });
-                if !copied { return; }
-                // shortcut: editors copy the whole line when nothing is selected, so text ending in a line break is
-                // left alone; revisit if flipping whole paragraphs is needed there
-                (sys::clip_text().filter(|t| !t.ends_with('\n')).unwrap_or_default(), Some(saved))
-            }
-        };
-        let f = flip(&text);
-        if f == text { if let Some(s) = saved { s.restore(); } return; }
-        let Some(saved) = saved.or_else(sys::Clip::save) else { return };
-        paste(&f, saved);
+        let Some(f) = (match unsafe { ax_text(0.5) } {
+            Some((_, Some(text), _)) if !text.is_empty() => flip_selection(&sh, &text, None),
+            Some((before, None, after)) if !before.is_empty() || !after.is_empty() => word_before(&before).and_then(|(w, gap)| retype(w, gap)),
+            _ => flip_by_keys(&sh), // no answer, or an empty helper field, as in Google Docs
+        }) else { return };
         Stats { words: f.split_whitespace().count() as u32, chars: f.chars().count() as u32, ..Default::default() }.add_to(&sh);
         let ctx = Box::into_raw(Box::new((has_ru(&f), sh)));
         unsafe { dispatch_async_f(&_dispatch_main_q, ctx as Ref, after_selection); }
+    }
+    fn flip_selection(sh: &Shared, text: &str, saved: Option<sys::Clip>) -> Option<String> {
+        let f = flip(text);
+        if f == text || !sh.selection.load(Relaxed) { if let Some(s) = saved { s.restore(); } return None; }
+        paste(&f, saved.or_else(sys::Clip::save)?);
+        Some(f)
+    }
+    /// Replaces the word before the caret; `gap` is what stands between them.
+    fn retype(word: &str, gap: &str) -> Option<String> {
+        let f = flip(word);
+        if f == word { return None; }
+        unsafe { type_over(word.chars().count() + gap.chars().count(), &format!("{f}{gap}"), |e| CGEventPost(1, e)); }
+        Some(f)
+    }
+    /// The app does not tell its text: copy the selection, and when there is none, select backwards until the whole word is in.
+    fn flip_by_keys(sh: &Shared) -> Option<String> {
+        let saved = sys::Clip::save()?;
+        let copy = || {
+            let before = sys::clip_count();
+            unsafe { shortcut(KEY_C, CMD); }
+            (0..20).any(|_| { std::thread::sleep(Duration::from_millis(20)); sys::clip_count() != before }).then(sys::clip_text).flatten()
+        };
+        // shortcut: editors copy the whole line when nothing is selected, so text ending in a line break is
+        // taken for no selection; revisit if flipping whole paragraphs is needed there
+        let line = copy();
+        if let Some(t) = line.as_ref().filter(|t| !t.is_empty() && !t.ends_with('\n')) { return flip_selection(sh, t, Some(saved)); }
+        let mut seen = String::new();
+        if !unsafe { ax_is_list() } { // there the arrows move the selection
+            for _ in 0..8 {
+                unsafe { shortcut(LEFT, ALT | SHIFT | ARROW); }
+                let Some(t) = copy().filter(|t| Some(t) != line.as_ref() && t.len() > seen.len()) else { break };
+                seen = t;
+                if word_before(&seen).is_some_and(|(w, gap)| w.len() + gap.len() < seen.len()) { break; }
+            }
+        }
+        if !seen.is_empty() { unsafe { shortcut(RIGHT, ARROW); } } // the caret is back in its place
+        let f = word_before(&seen).and_then(|(w, gap)| retype(w, gap));
+        saved.restore();
+        f
     }
     extern "C" fn after_selection(ctx: Ref) {
         let (ru, sh) = *unsafe { Box::from_raw(ctx as *mut (bool, Arc<Shared>)) };
@@ -400,25 +488,70 @@ mod mac {
         if sys::clip_count() == mine { saved.restore(); }
     }
 
-    /// Selected text of the focused field; None when the app does not say.
-    unsafe fn ax_selection() -> Option<String> {
-        let attr = |e: Ref, name: &[u8]| {
-            let (key, mut out) = (CFStringCreateWithCString(NULL, name.as_ptr(), UTF8), NULL);
-            let err = AXUIElementCopyAttributeValue(e, key, &mut out);
-            CFRelease(key);
-            (err == 0 && !out.is_null()).then_some(out)
-        };
+    unsafe fn ax_attr(e: Ref, name: &[u8]) -> Option<Ref> {
+        let (key, mut out) = (CFStringCreateWithCString(NULL, name.as_ptr(), UTF8), NULL);
+        let err = AXUIElementCopyAttributeValue(e, key, &mut out);
+        CFRelease(key);
+        (err == 0 && !out.is_null()).then_some(out)
+    }
+    unsafe fn ax_string(v: Ref) -> Option<String> {
+        let s = if CFGetTypeID(v) == CFStringGetTypeID() { cf_string(v) } else { None };
+        CFRelease(v);
+        s
+    }
+    unsafe fn ax_focused() -> Option<Ref> {
         let all = AXUIElementCreateSystemWide();
-        AXUIElementSetMessagingTimeout(all, 0.5);
-        let field = attr(all, b"AXFocusedUIElement\0");
+        let field = ax_attr(all, b"AXFocusedUIElement\0");
         CFRelease(all);
-        let field = field?;
-        let sel = attr(field, b"AXSelectedText\0");
+        field
+    }
+    unsafe fn ax_is_list() -> bool {
+        let Some(field) = ax_focused() else { return false };
+        let role = ax_attr(field, b"AXRole\0").and_then(|r| ax_string(r)).unwrap_or_default();
         CFRelease(field);
-        let sel = sel?;
-        let text = if CFGetTypeID(sel) == CFStringGetTypeID() { cf_string(sel) } else { None };
-        CFRelease(sel);
+        ["AXList", "AXOutline", "AXTable", "AXBrowser", "AXGrid"].contains(&role.as_str())
+    }
+    /// Text of the focused field: up to NEAR characters before the caret, the selection (if any), as much after. None when the app does not say.
+    unsafe fn ax_text(timeout: f32) -> Option<(String, Option<String>, String)> {
+        let all = AXUIElementCreateSystemWide();
+        AXUIElementSetMessagingTimeout(all, timeout); // on this element it is set for the whole app
+        CFRelease(all);
+        let field = ax_focused()?;
+        let text = ax_field_text(field);
+        CFRelease(field);
         text
+    }
+    unsafe fn ax_field_text(field: Ref) -> Option<(String, Option<String>, String)> {
+        let v = ax_attr(field, b"AXSelectedTextRange\0")?;
+        let mut sel = [0i64; 2]; // CFRange: where, how long; counted in UTF-16
+        let ok = CFGetTypeID(v) == AXValueGetTypeID() && AXValueGetValue(v, 4, sel.as_mut_ptr() as Ref);
+        CFRelease(v);
+        let [at, len] = sel;
+        if !ok || at < 0 || len < 0 { return None; }
+        let mut whole: Option<Vec<u16>> = None; // read only when the app cannot give a part
+        let total = ax_attr(field, b"AXNumberOfCharacters\0").and_then(|n| {
+            let mut t = 0i64;
+            let ok = CFGetTypeID(n) == CFNumberGetTypeID() && CFNumberGetValue(n, 4, &mut t as *mut i64 as Ref);
+            CFRelease(n);
+            ok.then_some(t)
+        });
+        let mut part = |from: i64, to: i64| -> Option<String> {
+            if let Some(to) = total.map(|t| to.min(t)) {
+                if from >= to { return Some(String::new()); }
+                let range = AXValueCreate(4, [from, to - from].as_ptr() as *const c_void);
+                let (key, mut out) = (CFStringCreateWithCString(NULL, b"AXStringForRange\0".as_ptr(), UTF8), NULL);
+                let err = AXUIElementCopyParameterizedAttributeValue(field, key, range, &mut out);
+                CFRelease(key); CFRelease(range);
+                if err == 0 && !out.is_null() { return ax_string(out); }
+            }
+            if whole.is_none() { whole = Some(ax_attr(field, b"AXValue\0").and_then(|v| ax_string(v))?.encode_utf16().collect()); }
+            let w = whole.as_ref()?;
+            let cut = |i: i64| (i.max(0) as usize).min(w.len());
+            Some(String::from_utf16_lossy(&w[cut(from)..cut(to)]))
+        };
+        let (before, after) = (part((at - NEAR).max(0), at)?, part(at + len, at + len + NEAR)?);
+        let selected = if len > 0 { Some(ax_attr(field, b"AXSelectedText\0").and_then(|v| ax_string(v)).unwrap_or_default()) } else { None };
+        Some((before, selected, after))
     }
     unsafe fn cf_string(s: Ref) -> Option<String> {
         let mut buf = vec![0u8; CFStringGetMaximumSizeForEncoding(CFStringGetLength(s), UTF8) as usize + 1];
@@ -429,8 +562,11 @@ mod mac {
 
     /// Backspace `del` times, then type `text`; all of it goes ahead of the event being handled.
     unsafe fn replace(proxy: Ref, del: usize, text: &str) {
-        for _ in 0..del { key(BACKSPACE, None, 0, |e| CGEventTapPostEvent(proxy, e)); }
-        for ch in text.chars() { key(0, Some(ch), 0, |e| CGEventTapPostEvent(proxy, e)); }
+        type_over(del, text, |e| CGEventTapPostEvent(proxy, e));
+    }
+    unsafe fn type_over(del: usize, text: &str, post: impl Fn(Ref)) {
+        for _ in 0..del { key(BACKSPACE, None, 0, &post); }
+        for ch in text.chars() { key(0, Some(ch), 0, &post); }
     }
     unsafe fn shortcut(code: u16, flags: u64) { key(code, None, flags, |e| CGEventPost(1, e)); }
     /// Flags are set explicitly: a held Shift must not leak into our keys.
@@ -522,9 +658,18 @@ mod tests {
         assert_eq!(seen, [("a".to_string(), 3), ("b".to_string(), 2)]);
         s.set_word_exception("Git", true); // already there in another case: no twin
         assert_eq!(*s.ex_words.lock().unwrap(), ["iPhone", "Git"]);
+        s.set_rule("git", "Git"); s.set_rule("GIT", "git"); // a rule takes the word out of the exceptions and replaces the older rule
+        assert_eq!((s.ex_words.lock().unwrap().len(), s.rules.lock().unwrap().clone()), (1, vec![Rule { from: "GIT".into(), to: "git".into() }]));
         let app = ["Терминал", "Terminal", "com.apple.Terminal"].map(String::from);
         s.set_app_exception(&app, false); // listed under another of its names
         assert_eq!(*s.ex_apps.lock().unwrap(), ["iTerm"]);
+    }
+    #[test]
+    fn words_around_the_caret() {
+        for (text, want) in [("мир ghbdtn", Some(("ghbdtn", ""))), ("ye;yj  ", Some(("ye;yj", "  "))), ("a\nслово ", Some(("слово", " "))), ("слово – ", Some(("слово", " – "))), ("слово\n", None), ("слово\t", None), ("  ", None), ("", None)] {
+            assert_eq!(word_before(text), want, "{text:?}");
+        }
+        assert_eq!((head("мой При"), tail("ет, да"), head("мой "), tail(" да")), ("При", "ет,", "", ""));
     }
     #[test]
     fn excluded_apps() {

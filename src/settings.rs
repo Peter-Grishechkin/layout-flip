@@ -1,5 +1,6 @@
 //! Toggles, exceptions and statistics between launches: a plain "key=value" file.
 use crate::hook::Shared;
+use crate::Rule;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::Mutex;
@@ -25,19 +26,22 @@ fn to_text(s: &Shared) -> String {
     for (k, list) in [("ex_word", &s.ex_words), ("ex_app", &s.ex_apps)] {
         for w in list.lock().unwrap().iter() { o += &format!("{k}={w}\n"); }
     }
+    for r in s.rules.lock().unwrap().iter() { o += &format!("rule={}\t{}\n", r.from, r.to); }
     o
 }
 /// Unknown keys and broken values are skipped, so the defaults stay.
 fn apply(s: &Shared, text: &str) {
-    let (mut words, mut apps) = (vec![], vec![]);
+    let (mut words, mut apps, mut rules) = (vec![], vec![], vec![]);
     for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
         if let Some((_, a)) = bools(s).iter().find(|x| x.0 == k) { if let Ok(b) = v.parse() { a.store(b, Relaxed); } }
         if let Some((_, a)) = counters(s).iter().find(|x| x.0 == k) { if let Ok(n) = v.parse() { a.store(n, Relaxed); } }
         if k == "ex_word" { words.push(v.to_string()); }
         if k == "ex_app" { apps.push(v.to_string()); }
+        if k == "rule" { if let Some((from, to)) = v.split_once('\t') { rules.push(Rule { from: from.into(), to: to.into() }); } }
     }
     *s.ex_words.lock().unwrap() = words;
     *s.ex_apps.lock().unwrap() = apps;
+    *s.rules.lock().unwrap() = rules;
 }
 
 pub fn load(s: &Shared) {
@@ -63,7 +67,8 @@ fn settings_survive_a_restart() {
     a.sound.store(true, Relaxed); a.autoswitch.store(false, Relaxed); a.chars.store(42, Relaxed);
     *a.ex_words.lock().unwrap() = vec!["a=b".into(), "ключ".into()];
     a.ex_apps.lock().unwrap().clear();
+    a.set_rule("РТЛ", "РЛТ"); a.set_rule("a=b", "a = b");
     let b = Shared::default();
-    apply(&b, &(to_text(&a) + "junk\nsound=maybe\n"));
+    apply(&b, &(to_text(&a) + "junk\nsound=maybe\nrule=half\n"));
     assert_eq!(to_text(&a), to_text(&b));
 }

@@ -83,11 +83,32 @@ fn is_word(w: &str, ru: bool) -> bool {
 }
 fn bare(w: &str) -> &str { w.trim_matches(|c: char| !c.is_alphabetic()) }
 
+/// The letter `c` between two letters of the other layout, moved to their layout: и d е – в.
+fn between(left: char, c: char, right: char) -> Option<char> {
+    let n = if is_ru(left) && is_ru(right) && is_en(c) { en_to_ru(c) } else if is_en(left) && is_en(right) && is_ru(c) { ru_to_en(c) } else { return None };
+    n.is_alphabetic().then_some(n)
+}
+/// What a key pressed inside a word should give, when the layout is not the one of the word.
+/// `ru_layout`: a comma from the Russian layout is a comma, the same sign from the English one may be the letter б.
+pub fn inside(head: &str, c: char, tail: &str, ru_layout: bool) -> Option<char> {
+    let (left, right) = (head.chars().last()?, tail.chars().next()?);
+    if let Some(n) = between(left, c, right) { return Some(n); }
+    if ru_layout || !is_ru(left) || !is_ru(right) || !LETTER_KEYS.contains(c) { return None; }
+    let n = en_to_ru(c); // the sign may be meant as a sign: only a real word makes it a letter
+    is_word(&bare(&format!("{head}{n}{tail}")).to_lowercase(), true).then_some(n)
+}
+/// A finished word with single letters of the other layout inside: Приdет – Привет.
+fn mend(w: &str) -> Option<String> {
+    let mut cs: Vec<char> = w.chars().collect();
+    for i in 1..cs.len().saturating_sub(1) { if let Some(n) = between(cs[i - 1], cs[i], cs[i + 1]) { cs[i] = n; } }
+    (!(cs.iter().any(|c| is_ru(*c)) && cs.iter().any(|c| is_en(*c)))).then(|| cs.iter().collect())
+}
+
 /// The token in the other layout if it was typed in the wrong one.
 /// Order: a real word as typed stays; a real word in the other layout wins; bigrams decide for the rest.
 fn detect(w: &str, ru_ctx: bool) -> Option<String> {
     let ru = has_ru(w);
-    if ru && w.chars().any(is_en) { return None; }
+    if ru && w.chars().any(is_en) { return mend(w); }
     let letter = |c: char| c == '-' || if ru { is_ru(c) } else { is_en(c) || LETTER_KEYS.contains(c) };
     let body = w.trim_matches(|c| !letter(c));
     let core = bare(body);
@@ -131,6 +152,49 @@ fn map_case(src: &str, to: &str) -> String {
     } else { to.to_string() }
 }
 
+/// The user's own rule: `from` always becomes `to`, whichever layout either was typed in. Equal words: the word just stays itself.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct Rule { pub from: String, pub to: String }
+impl Rule {
+    /// A small-letter rule follows the case of the typed word; a rule with capitals is written exactly as it is.
+    fn write(&self, typed: &str) -> String {
+        if self.to.chars().any(char::is_uppercase) { return self.to.clone(); }
+        if typed.chars().filter(|c| c.is_alphabetic()).count() > 1 && !typed.chars().any(char::is_lowercase) { return self.to.to_uppercase(); }
+        map_case(typed, &self.to)
+    }
+}
+/// The token rewritten by a rule. Signs around the word stay, but a sign key may be a letter of the word (k.,k. – люблю),
+/// so the token is tried with all of its signs first.
+fn by_rule(w: &str, rules: &[Rule]) -> Option<String> {
+    if rules.is_empty() { return None; }
+    let typed: Vec<char> = w.chars().collect();
+    let ru = has_ru(w);
+    let keys: Vec<char> = typed.iter().map(|c| if ru { ru_to_en(*c) } else { en_to_ru(*c) }).collect();
+    let find = |part: &str| {
+        let low = part.to_lowercase();
+        rules.iter().find(|r| r.from.to_lowercase() == low).or_else(|| rules.iter().find(|r| r.to.to_lowercase() == low))
+    };
+    let n = typed.len();
+    for flipped in [false, true] {
+        if flipped && is_word(&bare(w).to_lowercase(), ru) { break; } // a rule for tot must not eat a real еще
+        let word = if flipped { &keys } else { &typed };
+        let sign = |i: usize| !typed[i].is_alphabetic() || flipped && !keys[i].is_alphabetic();
+        // outside the word a flipped token keeps a typed sign, unless its key is a sign in the other layout as well (^ is a comma)
+        let around = |i: usize| if flipped && (typed[i].is_alphabetic() || !ru && !keys[i].is_alphabetic()) { keys[i] } else { typed[i] };
+        for a in 0..n {
+            for b in (a + 1..=n).rev() {
+                let part: String = word[a..b].iter().collect();
+                if let Some(r) = find(&part) {
+                    return Some((0..a).map(around).chain(r.write(&part).chars()).chain((b..n).map(around)).collect());
+                }
+                if !sign(b - 1) { break; }
+            }
+            if !sign(a) { break; }
+        }
+    }
+    None
+}
+
 #[derive(Default, Clone)]
 pub struct Stats { pub words: u32, pub chars: u32, pub caps: u32, pub yo: u32, pub typos: u32 }
 impl Stats {
@@ -140,11 +204,11 @@ impl Stats {
 }
 
 #[derive(Default, Clone)]
-pub struct Cfg { pub autoswitch: bool, pub autocorrect: bool, pub yofikator: bool, pub double_caps: bool, pub ex_words: Vec<String>, pub ru_ctx: bool }
+pub struct Cfg { pub autoswitch: bool, pub autocorrect: bool, pub yofikator: bool, pub double_caps: bool, pub ex_words: Vec<String>, pub rules: Vec<Rule>, pub ru_ctx: bool }
 impl Cfg {
     pub fn from_shared(s: &hook::Shared) -> Cfg {
         Cfg { autoswitch: s.layout.load(Relaxed), autocorrect: s.autocorrect.load(Relaxed), yofikator: s.yofikator.load(Relaxed),
-            double_caps: s.double_caps.load(Relaxed), ex_words: s.ex_words.lock().unwrap().clone(), ru_ctx: false }
+            double_caps: s.double_caps.load(Relaxed), ex_words: s.ex_words.lock().unwrap().clone(), rules: s.rules.lock().unwrap().clone(), ru_ctx: false }
     }
 }
 
@@ -157,6 +221,10 @@ fn word_listed(list: &[String], w: &str) -> bool { list.iter().any(|e| [w, bare(
 pub fn fix_word(w: &str, cfg: &Cfg, st: &mut Stats) -> String {
     if w.is_empty() { return String::new(); }
     if word_listed(&cfg.ex_words, w) { return w.to_string(); }
+    if let Some(r) = by_rule(w, &cfg.rules) {
+        if has_ru(&r) != has_ru(w) { st.words += 1; st.chars += r.chars().count() as u32; } else if r != w { st.typos += 1; }
+        return r;
+    }
     // 1) wrong layout
     let switched = if cfg.autoswitch { detect(w, cfg.ru_ctx) } else { None };
     let whole = switched.as_deref().unwrap_or(w);
@@ -182,10 +250,10 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned());
     let shot = value("--screenshot");
-    let view = value("--view").unwrap_or_default(); // with --screenshot only: now, rules, keys, exceptions, access + dark, pause, empty, small
+    let view = value("--view").unwrap_or_default(); // with --screenshot only: now, rules, exceptions, keys, settings, access + dark, pause, empty, small
     if let Some(p) = &shot { if let Some(d) = std::path::Path::new(p).parent() { let _ = std::fs::create_dir_all(d); } }
-    let size = if view.contains("small") { [600.0, 480.0] } else { [660.0, 720.0] };
-    let mut vb = egui::ViewportBuilder::default().with_inner_size(size).with_min_inner_size([600.0, 480.0]).with_title("Layout Flip")
+    let size = if view.contains("small") { [690.0, 480.0] } else { [700.0, 720.0] };
+    let mut vb = egui::ViewportBuilder::default().with_inner_size(size).with_min_inner_size([690.0, 480.0]).with_title("Layout Flip")
         .with_fullsize_content_view(true).with_title_shown(false).with_titlebar_shown(false);
     let hide = args.iter().any(|a| a == "--hidden"); // started at login
     if shot.is_some() || hide { vb = vb.with_active(false); }
@@ -243,6 +311,30 @@ mod tests {
             ("rfrjq-nj", "какой-то"), ("руддщ", "hello"), ("руддщб", "hello,"), ("еру", "the"), ("шы", "is"), ("гч", "ux"), ("гш", "ui"), ("цщквзкуыы", "wordpress")] {
             assert_eq!(fix(w), want, "{w}");
         }
+    }
+    #[test]
+    fn a_letter_inside_a_word_takes_its_layout() {
+        for (head, c, tail, ru_layout, want) in [("При", 'd', "ет", false, Some('в')), ("При", 'D', "ЕТ", false, Some('В')), ("he", 'д', "lo", true, Some('l')),
+            ("лю", ',', "лю", false, Some('б')), ("привет", ',', "как", false, None), ("лю", ',', "лю", true, None), // a comma from the Russian layout
+            ("При", 'в', "ет", true, None), ("При", 'd', "", false, None), ("", 'd', "ет", false, None), ("При", 'd', "et", false, None), ("При", '1', "ет", false, None)] {
+            assert_eq!(inside(head, c, tail, ru_layout), want, "{head}{c}{tail}");
+        }
+        for (w, want) in [("Приdет", "Привет"), ("heдlo!", "hello!"), ("(Приdет)", "(Привет)"), ("пhиdет", "привет"), ("USBшный", "USBшный"), ("SMMщик", "SMMщик"), ("iPhoneом", "iPhoneом")] {
+            assert_eq!(fix(w), want);
+        }
+    }
+    #[test]
+    fn own_rules_always_win() {
+        let rule = |a: &str, b: &str| Rule { from: a.into(), to: b.into() };
+        let mut cfg = Cfg { autoswitch: true, autocorrect: true, ex_words: vec!["стоп".into()],
+            rules: vec![rule("РТЛ", "РЛТ"), rule("SEO", "SEO"), rule("люблю", "люблю"), rule("спс", "спасибо"), rule("стоп", "старт"), rule("tot", "tot")], ..Default::default() };
+        for (w, want) in [("РТЛ", "РЛТ"), ("HNK", "РЛТ"), ("HKN", "РЛТ"), ("РЛТ", "РЛТ"), ("рлт", "РЛТ"), ("hkn", "РЛТ"), ("HKN,", "РЛТ,"), ("HKN^", "РЛТ,"), ("(РТЛ).", "(РЛТ)."),
+            ("ЫУЩ", "SEO"), ("ЫУЩб", "SEO,"), ("ЫУЩ.", "SEO."), ("seo", "SEO"), ("k.,k.", "люблю"), ("K.,k.", "Люблю"), ("k.,k.!", "люблю!"), ("cgc", "спасибо"), ("Спс", "Спасибо"), ("СПС", "СПАСИБО"),
+            ("tot", "tot"), ("еще", "еще"), ("РЛТБ", "РЛТБ"), ("стоп", "стоп"), ("ghbdtn", "привет")] {
+            assert_eq!(fix_word(w, &cfg, &mut Stats::default()), want, "{w}");
+        }
+        cfg.autoswitch = false; // the rules do not depend on the layout switch
+        assert_eq!(fix_word("HKN", &cfg, &mut Stats::default()), "РЛТ");
     }
     #[test]
     fn flipping_twice_changes_nothing() {
